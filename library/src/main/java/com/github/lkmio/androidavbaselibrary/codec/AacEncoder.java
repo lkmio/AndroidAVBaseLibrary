@@ -16,7 +16,7 @@ public class AacEncoder implements AudioEncoder {
     private static final String MIME_TYPE = MediaFormat.MIMETYPE_AUDIO_AAC;
     private static final long DEQUEUE_TIMEOUT_US = 10_000L;
     private static final int DEFAULT_BIT_RATE = 64_000;
-    private static final int MAX_PENDING_PACKETS = 128;
+    private static final int PENDING_PACKET_LIMIT = 128;
 
     private static final class PendingPacket {
         final byte[] data;
@@ -130,22 +130,25 @@ public class AacEncoder implements AudioEncoder {
     @Override
     public void encode(byte[] pcmData, int offset, int size, long ptsUs, PacketConsumer consumer) {
         synchronized (mStateLock) {
+            validateInputLocked(pcmData, offset, size);
             flushPendingPacketsLocked(consumer);
             encodeInternalLocked(pcmData, offset, size, ptsUs, consumer);
         }
     }
 
-    private void encodeInternalLocked(byte[] pcmData, int offset, int size, long ptsUs, PacketConsumer consumer) {
+    private void validateInputLocked(byte[] pcmData, int offset, int size) {
         if (!mStarted || mCodec == null) {
             throw new IllegalStateException("encoder is not started");
         }
         if (pcmData == null) {
             throw new IllegalArgumentException("pcmData is null");
         }
-        if (offset < 0 || size < 0 || offset + size > pcmData.length) {
+        if (offset < 0 || size < 0 || offset > pcmData.length - size) {
             throw new IllegalArgumentException("invalid offset/size");
         }
+    }
 
+    private void encodeInternalLocked(byte[] pcmData, int offset, int size, long ptsUs, PacketConsumer consumer) {
         int remaining = size;
         int curOffset = offset;
         long currentPtsUs = ptsUs;
@@ -182,14 +185,20 @@ public class AacEncoder implements AudioEncoder {
     }
 
     /**
-     * Legacy single-packet encode API. Buffers all output packets produced by MediaCodec in FIFO
-     * order so multi-packet outputs are never discarded; returns the oldest pending packet (or null
-     * if none is ready yet). Callers feeding large PCM buffers can drain additional queued frames
-     * via {@link #pollPendingPacket()} or migrate to
-     * {@link #encode(byte[], int, int, long, PacketConsumer)}.
+     * Encodes PCM and returns the oldest ready AAC packet, or null. Drain additional packets
+     * with {@link #pollPendingPacket()}. A single input can produce more than 128 output packets.
+     * Use the callback overload to consume large batches without buffering their output.
+     *
+     * @throws IllegalStateException if the encoder is stopped or 128 or more packets are already
+     * queued. On a full queue, drain and retry the same PCM range. It has not been submitted.
      */
+    @Override
     public Packet encode(byte[] pcmData, int offset, int size, long ptsUs) {
         synchronized (mStateLock) {
+            validateInputLocked(pcmData, offset, size);
+            if (size > 0 && mPendingPackets.size() >= PENDING_PACKET_LIMIT) {
+                throw new IllegalStateException("Drain pending AAC packets before submitting more PCM");
+            }
             encodeInternalLocked(pcmData, offset, size, ptsUs, this::enqueuePendingPacketLocked);
             return pollPendingPacketLocked();
         }
@@ -219,10 +228,6 @@ public class AacEncoder implements AudioEncoder {
         }
         byte[] copy = new byte[len];
         dup.get(copy);
-        if (mPendingPackets.size() >= MAX_PENDING_PACKETS) {
-            mPendingPackets.pollFirst();
-            Log.w(TAG, "Pending AAC packet queue full (" + MAX_PENDING_PACKETS + "), dropping oldest packet");
-        }
         mPendingPackets.addLast(new PendingPacket(copy, packet.presentationTimeUs, packet.duration, packet.flags));
     }
 
