@@ -4,7 +4,6 @@ import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.util.Log;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
 
 public class RecordMP4Sink extends StreamSinkImpl {
@@ -33,6 +32,8 @@ public class RecordMP4Sink extends StreamSinkImpl {
     private boolean mWaitingNextVideoBoundary = false;
 
     private volatile boolean mNeedKeyFrame = true;
+    private volatile boolean mVideoSampleWritten;
+    private volatile boolean mRecordingError;
 
     public interface OnSegmentHandler {
         String allocPath();
@@ -58,6 +59,14 @@ public class RecordMP4Sink extends StreamSinkImpl {
         synchronized (mLock) {
             return mCurrentSegmentPath;
         }
+    }
+
+    public boolean hasWrittenVideoSample() {
+        return mVideoSampleWritten;
+    }
+
+    public boolean hasRecordingError() {
+        return mRecordingError;
     }
 
     public void setSegmentDurationSeconds(int seconds) {
@@ -101,6 +110,9 @@ public class RecordMP4Sink extends StreamSinkImpl {
             try {
                 if (isVideo) {
                     mMuxer.writeVideoSampleData(data, bufferInfo);
+                    if (bufferInfo.size > 0 && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        mVideoSampleWritten = true;
+                    }
                 } else if (packet.codec == AVCodec.AAC) {
                     mMuxer.writeAudioSampleData(data, bufferInfo);
                 } else {
@@ -108,6 +120,7 @@ public class RecordMP4Sink extends StreamSinkImpl {
                 }
             } catch (Exception e) {
                 Log.e(TAG, "write sample data failed", e);
+                mRecordingError = true;
                 closeCurrentSegmentLocked();
                 mWaitingNextVideoBoundary = true;
                 writeError = e;
@@ -187,14 +200,16 @@ public class RecordMP4Sink extends StreamSinkImpl {
             return;
         }
 
-        String path = mHandler.allocPath();
-        if (path == null || path.isEmpty()) {
-            Log.w(TAG, "allocPath returned empty path.");
-            return;
-        }
-
+        String path = null;
+        MP4Muxer muxer = null;
         try {
-            MP4Muxer muxer = new MP4Muxer(path);
+            path = mHandler.allocPath();
+            if (path == null || path.isEmpty()) {
+                mRecordingError = true;
+                Log.w(TAG, "allocPath returned empty path.");
+                return;
+            }
+            muxer = new MP4Muxer(path);
             if (audioTrack != null) {
                 muxer.addAudioTrack(audioTrack.mediaFormat);
             }
@@ -206,15 +221,22 @@ public class RecordMP4Sink extends StreamSinkImpl {
             muxer.writeHeader();
             mMuxer = muxer;
             mCurrentSegmentPath = path;
+            mRecordingError = false;
             mCurrentVideoPtsUs = 0L;
             mCurrentAudioPtsUs = 0L;
             mSegmentBasePtsUs = INVALID_PTS_US;
             mWaitingNextVideoBoundary = false;
             mNeedKeyFrame = true;
-        } catch (IOException e) {
-            Log.w(TAG, "create muxer failed, path=" + path, e);
         } catch (Exception e) {
+            mRecordingError = true;
             Log.w(TAG, "start muxer failed, path=" + path, e);
+            if (muxer != null) {
+                try {
+                    muxer.release();
+                } catch (Exception closeError) {
+                    Log.w(TAG, "release partial muxer failed", closeError);
+                }
+            }
         }
     }
 
@@ -282,16 +304,15 @@ public class RecordMP4Sink extends StreamSinkImpl {
         if (mMuxer == null) {
             return;
         }
+        mVideoSampleWritten = false;
+        if (!mMuxer.stopAndReport()) {
+            mRecordingError = true;
+        }
         try {
-            mMuxer.stop();
+            mMuxer.release();
         } catch (Exception e) {
-            Log.w(TAG, "stop segment muxer failed", e);
-        } finally {
-            try {
-                mMuxer.release();
-            } catch (Exception e) {
-                Log.w(TAG, "release segment muxer failed", e);
-            }
+            mRecordingError = true;
+            Log.w(TAG, "release segment muxer failed", e);
         }
 
         String finishedPath = mCurrentSegmentPath;

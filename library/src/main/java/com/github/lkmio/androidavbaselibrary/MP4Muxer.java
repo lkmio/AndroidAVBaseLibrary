@@ -76,14 +76,20 @@ public class MP4Muxer {
     }
 
     public void stop() {
+        stopAndReport();
+    }
+
+    boolean stopAndReport() {
         synchronized (mLock) {
             if (mReleased || !mStarted) {
-                return;
+                return true;
             }
             try {
                 mMediaMuxer.stop();
+                return true;
             } catch (Exception e) {
                 Log.w(TAG, "stop muxer failed", e);
+                return false;
             } finally {
                 mStarted = false;
             }

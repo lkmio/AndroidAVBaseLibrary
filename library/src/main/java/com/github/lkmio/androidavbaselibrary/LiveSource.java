@@ -26,6 +26,7 @@ public class LiveSource implements ILiveSource {
     private static final String TAG = "LiveSource";
 
     private static final long SLOW_CALLBACK_THRESHOLD_NS = 5_000_000L;
+    private static final long VIDEO_ACTIVITY_TIMEOUT_NS = 5_000_000_000L;
 
     private final CopyOnWriteArrayList<FrameSink> mAudioFrameSinks = new CopyOnWriteArrayList<>();
 
@@ -52,6 +53,8 @@ public class LiveSource implements ILiveSource {
     private final Object mWorkLock = new Object();
 
     private volatile boolean mStarted = false;
+    private volatile long mLastEncodedVideoNs;
+    private volatile boolean mCameraError;
 
     private AudioWorker mAudioWorker;
 
@@ -66,7 +69,7 @@ public class LiveSource implements ILiveSource {
     private Bitmap mSnapshotBitmap;
 
     private final WatermarkManager mWatermarkManager = new WatermarkManager();
-    private ILiveSource.OnDeviceErrorListener mOnDeviceErrorListener;
+    private volatile ILiveSource.OnDeviceErrorListener mOnDeviceErrorListener;
 
     private LiveSource(Builder builder) {
         mAudioConfig = builder.buildAudioConfig();
@@ -84,6 +87,16 @@ public class LiveSource implements ILiveSource {
             }
         }
         return AVCodec.NONE;
+    }
+
+    public boolean isVideoEncoding() {
+        long lastFrame = mLastEncodedVideoNs;
+        return mStarted && !mCameraError && lastFrame != 0L && hasVideoPacketSinkDemand()
+                && System.nanoTime() - lastFrame <= VIDEO_ACTIVITY_TIMEOUT_NS;
+    }
+
+    public boolean hasCameraError() {
+        return mCameraError;
     }
 
     public void setVideoCodec(AVCodec codec) {
@@ -342,6 +355,8 @@ public class LiveSource implements ILiveSource {
             if (mStarted) {
                 return;
             }
+            mLastEncodedVideoNs = 0L;
+            mCameraError = false;
             mStarted = true;
             startAudioWorkThreadIfNeeded();
             startVideoWorkThreadIfNeeded();
@@ -559,9 +574,6 @@ public class LiveSource implements ILiveSource {
     @Override
     public void setOnDeviceErrorListener(ILiveSource.OnDeviceErrorListener listener) {
         mOnDeviceErrorListener = listener;
-        if (mVideoWorker != null) {
-            mVideoWorker.setOnDeviceErrorListener(listener);
-        }
         if (mAudioWorker != null) {
             mAudioWorker.setOnDeviceErrorListener(listener);
         }
@@ -569,10 +581,11 @@ public class LiveSource implements ILiveSource {
 
     @Override
     public String getCameraId() {
-        if (mVideoWorker != null) {
-            return mVideoWorker.getCameraId();
+        VideoWorker worker = mVideoWorker;
+        if (worker != null) {
+            return worker.getCameraId();
         }
-        return mVideoConfig.cameraId;
+        return mVideoConfig == null ? null : mVideoConfig.cameraId;
     }
 
     private Integer getCurrentFacing() {
@@ -594,6 +607,8 @@ public class LiveSource implements ILiveSource {
         CameraUtils.resolveVideoSize(mVideoConfig.context, cameraId, mVideoConfig.width, mVideoConfig.height, size);
         boolean switched = mVideoWorker.switchCamera(cameraId, info.sensorOrientation, info.mirrorX, info.mirrorY, size[0], size[1]);
         if (switched) {
+            mLastEncodedVideoNs = 0L;
+            mCameraError = false;
             mWatermarkManager.syncToVideoWorker(mVideoWorker, cameraId, info.facing);
         }
         return switched;
@@ -831,6 +846,7 @@ public class LiveSource implements ILiveSource {
                     @Override
                     public void onFrame(Frame frame) {
                         processStreamSinkTimeouts();
+                        mCameraError = false;
                         dispatchVideoFrame(frame);
                     }
 
@@ -853,9 +869,21 @@ public class LiveSource implements ILiveSource {
         if (mPendingCameraOpenListener != null) {
             mVideoWorker.setOnCameraOpenListener(mPendingCameraOpenListener);
         }
-        if (mOnDeviceErrorListener != null) {
-            mVideoWorker.setOnDeviceErrorListener(mOnDeviceErrorListener);
-        }
+        mVideoWorker.setOnDeviceErrorListener(new ILiveSource.OnDeviceErrorListener() {
+            @Override
+            public void onCameraError(String cameraId, String errorMsg) {
+                mCameraError = true;
+                mLastEncodedVideoNs = 0L;
+                ILiveSource.OnDeviceErrorListener listener = mOnDeviceErrorListener;
+                if (listener != null) listener.onCameraError(cameraId, errorMsg);
+            }
+
+            @Override
+            public void onAudioError(String errorMsg) {
+                ILiveSource.OnDeviceErrorListener listener = mOnDeviceErrorListener;
+                if (listener != null) listener.onAudioError(errorMsg);
+            }
+        });
 
         mVideoWorker.start();
     }
@@ -965,6 +993,10 @@ public class LiveSource implements ILiveSource {
     }
 
     private void dispatchVideoPacket(Packet packet) {
+        if (packet.data != null && packet.data.hasRemaining()
+                && (packet.flags & android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+            mLastEncodedVideoNs = System.nanoTime();
+        }
         for (PacketSink sink : mVideoPacketSinks) {
             if (packet.codec == sink.getCodec()) {
                 long startNs = System.nanoTime();
