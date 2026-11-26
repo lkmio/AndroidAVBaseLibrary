@@ -9,15 +9,32 @@ import com.github.lkmio.androidavbaselibrary.AVCodec;
 import com.github.lkmio.androidavbaselibrary.Packet;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 
 public class AacEncoder implements AudioEncoder {
     private static final String TAG = "AacEncoder";
     private static final String MIME_TYPE = MediaFormat.MIMETYPE_AUDIO_AAC;
     private static final long DEQUEUE_TIMEOUT_US = 10_000L;
     private static final int DEFAULT_BIT_RATE = 64_000;
+    private static final int MAX_PENDING_PACKETS = 128;
+
+    private static final class PendingPacket {
+        final byte[] data;
+        final long presentationTimeUs;
+        final int duration;
+        final int flags;
+
+        PendingPacket(byte[] data, long presentationTimeUs, int duration, int flags) {
+            this.data = data;
+            this.presentationTimeUs = presentationTimeUs;
+            this.duration = duration;
+            this.flags = flags;
+        }
+    }
 
     private final Object mStateLock = new Object();
     private final MediaCodec.BufferInfo mBufferInfo = new MediaCodec.BufferInfo();
+    private final ArrayDeque<PendingPacket> mPendingPackets = new ArrayDeque<>();
 
     private MediaCodec mCodec;
     private boolean mStarted;
@@ -113,56 +130,128 @@ public class AacEncoder implements AudioEncoder {
     @Override
     public void encode(byte[] pcmData, int offset, int size, long ptsUs, PacketConsumer consumer) {
         synchronized (mStateLock) {
-            if (!mStarted || mCodec == null) {
-                throw new IllegalStateException("encoder is not started");
-            }
-            if (pcmData == null) {
-                throw new IllegalArgumentException("pcmData is null");
-            }
-            if (offset < 0 || size < 0 || offset + size > pcmData.length) {
-                throw new IllegalArgumentException("invalid offset/size");
-            }
-
-            int remaining = size;
-            int curOffset = offset;
-            long currentPtsUs = ptsUs;
-            int bytesPerSec = mSampleRate * mChannelCount * 2;
-
-            while (remaining > 0) {
-                int inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
-                if (inputIndex < 0) {
-                    // Drain outputs to free MediaCodec buffers before retrying once
-                    drainAllOutputs(false, consumer);
-                    inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
-                    if (inputIndex < 0) {
-                        break;
-                    }
-                }
-                ByteBuffer inputBuffer = mCodec.getInputBuffer(inputIndex);
-                if (inputBuffer == null) {
-                    mCodec.queueInputBuffer(inputIndex, 0, 0, currentPtsUs, 0);
-                    break;
-                }
-                inputBuffer.clear();
-                int chunk = Math.min(remaining, inputBuffer.remaining());
-                inputBuffer.put(pcmData, curOffset, chunk);
-                mCodec.queueInputBuffer(inputIndex, 0, chunk, currentPtsUs, 0);
-                curOffset += chunk;
-                remaining -= chunk;
-                if (bytesPerSec > 0) {
-                    currentPtsUs += (chunk * 1_000_000L) / bytesPerSec;
-                }
-                drainAllOutputs(false, consumer);
-            }
-
-            drainAllOutputs(false, consumer);
+            flushPendingPacketsLocked(consumer);
+            encodeInternalLocked(pcmData, offset, size, ptsUs, consumer);
         }
     }
 
+    private void encodeInternalLocked(byte[] pcmData, int offset, int size, long ptsUs, PacketConsumer consumer) {
+        if (!mStarted || mCodec == null) {
+            throw new IllegalStateException("encoder is not started");
+        }
+        if (pcmData == null) {
+            throw new IllegalArgumentException("pcmData is null");
+        }
+        if (offset < 0 || size < 0 || offset + size > pcmData.length) {
+            throw new IllegalArgumentException("invalid offset/size");
+        }
+
+        int remaining = size;
+        int curOffset = offset;
+        long currentPtsUs = ptsUs;
+        int bytesPerSec = mSampleRate * mChannelCount * 2;
+
+        while (remaining > 0) {
+            int inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
+            if (inputIndex < 0) {
+                // Drain outputs to free MediaCodec buffers before retrying once
+                drainAllOutputs(false, consumer);
+                inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
+                if (inputIndex < 0) {
+                    break;
+                }
+            }
+            ByteBuffer inputBuffer = mCodec.getInputBuffer(inputIndex);
+            if (inputBuffer == null) {
+                mCodec.queueInputBuffer(inputIndex, 0, 0, currentPtsUs, 0);
+                break;
+            }
+            inputBuffer.clear();
+            int chunk = Math.min(remaining, inputBuffer.remaining());
+            inputBuffer.put(pcmData, curOffset, chunk);
+            mCodec.queueInputBuffer(inputIndex, 0, chunk, currentPtsUs, 0);
+            curOffset += chunk;
+            remaining -= chunk;
+            if (bytesPerSec > 0) {
+                currentPtsUs += (chunk * 1_000_000L) / bytesPerSec;
+            }
+            drainAllOutputs(false, consumer);
+        }
+
+        drainAllOutputs(false, consumer);
+    }
+
+    /**
+     * Legacy single-packet encode API. Buffers all output packets produced by MediaCodec in FIFO
+     * order so multi-packet outputs are never discarded; returns the oldest pending packet (or null
+     * if none is ready yet). Callers feeding large PCM buffers can drain additional queued frames
+     * via {@link #pollPendingPacket()} or migrate to
+     * {@link #encode(byte[], int, int, long, PacketConsumer)}.
+     */
     public Packet encode(byte[] pcmData, int offset, int size, long ptsUs) {
-        final Packet[] last = new Packet[1];
-        encode(pcmData, offset, size, ptsUs, packet -> last[0] = packet);
-        return last[0];
+        synchronized (mStateLock) {
+            encodeInternalLocked(pcmData, offset, size, ptsUs, this::enqueuePendingPacketLocked);
+            return pollPendingPacketLocked();
+        }
+    }
+
+    /**
+     * Poll the next buffered AAC packet produced by previous {@link #encode(byte[], int, int, long)}
+     * calls, or null if no pending packets remain.
+     */
+    public Packet pollPendingPacket() {
+        synchronized (mStateLock) {
+            if (mStarted && mCodec != null && mPendingPackets.isEmpty()) {
+                drainAllOutputs(false, this::enqueuePendingPacketLocked);
+            }
+            return pollPendingPacketLocked();
+        }
+    }
+
+    private void enqueuePendingPacketLocked(Packet packet) {
+        if (packet == null || packet.data == null) {
+            return;
+        }
+        ByteBuffer dup = packet.data.duplicate();
+        int len = dup.remaining();
+        if (len <= 0) {
+            return;
+        }
+        byte[] copy = new byte[len];
+        dup.get(copy);
+        if (mPendingPackets.size() >= MAX_PENDING_PACKETS) {
+            mPendingPackets.pollFirst();
+            Log.w(TAG, "Pending AAC packet queue full (" + MAX_PENDING_PACKETS + "), dropping oldest packet");
+        }
+        mPendingPackets.addLast(new PendingPacket(copy, packet.presentationTimeUs, packet.duration, packet.flags));
+    }
+
+    private Packet pollPendingPacketLocked() {
+        PendingPacket pending = mPendingPackets.pollFirst();
+        if (pending == null) {
+            return null;
+        }
+        ensureOutputBufferCapacity(pending.data.length);
+        mOutputDataBuffer.clear();
+        mOutputDataBuffer.put(pending.data);
+        mOutputDataBuffer.flip();
+
+        mReusablePacket.codec = AVCodec.AAC;
+        mReusablePacket.data = mOutputDataBuffer;
+        mReusablePacket.presentationTimeUs = pending.presentationTimeUs;
+        mReusablePacket.duration = pending.duration;
+        mReusablePacket.flags = pending.flags;
+        return mReusablePacket;
+    }
+
+    private void flushPendingPacketsLocked(PacketConsumer consumer) {
+        if (consumer == null) {
+            return;
+        }
+        Packet pending;
+        while ((pending = pollPendingPacketLocked()) != null) {
+            consumer.onPacket(pending);
+        }
     }
 
     public byte[] getAudioSpecificConfig() {
@@ -327,6 +416,7 @@ public class AacEncoder implements AudioEncoder {
         }
         mStarted = false;
         mOutputFormat = null;
+        mPendingPackets.clear();
     }
 
     private byte[] buildAudioSpecificConfig(int sampleRate, int channelCount) {
