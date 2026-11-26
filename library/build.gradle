@@ -15,12 +15,6 @@ android {
         consumerProguardFiles "consumer-rules.pro"
     }
 
-    sourceSets {
-        main {
-            jniLibs.srcDirs = ['libs']
-        }
-    }
-
     buildTypes {
         release {
             minifyEnabled false
@@ -52,8 +46,8 @@ afterEvaluate {
             release(MavenPublication) {
                 from components.release
                 groupId = 'com.github.lkmio'
-                artifactId = 'androidavbaselibrary'
-                version = '1.1.1-alpha'
+                artifactId = 'AndroidAVBaseLibrary'
+                version = 'v1.1.3'
             }
         }
     }

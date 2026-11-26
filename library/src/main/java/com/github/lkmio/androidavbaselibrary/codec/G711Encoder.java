@@ -14,6 +14,10 @@ public class G711Encoder implements AudioEncoder {
 
     AVCodec mCodec;
 
+    private final int mSampleRate;
+
+    private final int mChannelCount;
+
     private MediaFormat mMediaFormat;
 
     private final Packet mReusablePacket = new Packet();
@@ -23,8 +27,14 @@ public class G711Encoder implements AudioEncoder {
     private ByteBuffer mOutputDataBuffer;
 
     public G711Encoder(AVCodec codec) {
+        this(codec, 8000, 1);
+    }
+
+    public G711Encoder(AVCodec codec, int sampleRate, int channelCount) {
         assert AVCodec.G711A == codec || AVCodec.G711U == codec;
         this.mCodec = codec;
+        this.mSampleRate = sampleRate > 0 ? sampleRate : 8000;
+        this.mChannelCount = channelCount > 0 ? channelCount : 1;
     }
 
     @Override
@@ -34,6 +44,9 @@ public class G711Encoder implements AudioEncoder {
 
     @Override
     public Packet encode(byte[] pcmData, int offset, int size, long ptsUs) {
+        if (pcmData == null || offset < 0 || size < 2 || offset + size > pcmData.length) {
+            return null;
+        }
         int outputSize = size / 2;
         ensureOutputBufferCapacity(outputSize);
         if (AVCodec.G711A == mCodec) {
@@ -49,7 +62,8 @@ public class G711Encoder implements AudioEncoder {
         mReusablePacket.data = mOutputDataBuffer;
         mReusablePacket.codec = mCodec;
         mReusablePacket.presentationTimeUs = ptsUs;
-        mReusablePacket.duration = (int) (1000 / (8000.0 * 2 / size));
+        double bytesPerMs = (mSampleRate * mChannelCount * 2.0) / 1000.0;
+        mReusablePacket.duration = bytesPerMs > 0 ? Math.max(1, (int) Math.round(size / bytesPerMs)) : 20;
         mReusablePacket.flags = 0;
         return mReusablePacket;
     }
@@ -57,7 +71,7 @@ public class G711Encoder implements AudioEncoder {
     @Override
     public boolean start() {
         String mime = AVCodec.G711A == mCodec ? MIME_G711A : MIME_G711U;
-        mMediaFormat = MediaFormat.createAudioFormat(mime, 8000, 1);
+        mMediaFormat = MediaFormat.createAudioFormat(mime, mSampleRate, mChannelCount);
         return true;
     }
 

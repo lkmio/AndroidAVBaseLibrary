@@ -695,15 +695,26 @@ public class LiveSource implements ILiveSource {
         mVideoCodecs = videoCodecs.toArray(new AVCodec[0]);
 
         if (mAudioCodecs.length == 0) {
-            mCachedTracks.entrySet().removeIf(entry -> entry.getValue().mediaType == AVMediaType.AV_MEDIA_TYPE_AUDIO);
+            removeCachedTracksByType(AVMediaType.AV_MEDIA_TYPE_AUDIO);
         }
         if (mVideoCodecs.length == 0) {
-            mCachedTracks.entrySet().removeIf(entry -> entry.getValue().mediaType == AVMediaType.AV_MEDIA_TYPE_VIDEO);
+            removeCachedTracksByType(AVMediaType.AV_MEDIA_TYPE_VIDEO);
         }
 
         start();
         wakeupAudioWorkThread();
         wakeupVideoWorkThread();
+    }
+
+    private void removeCachedTracksByType(AVMediaType mediaType) {
+        java.util.Iterator<Map.Entry<AVCodec, Track>> it = mCachedTracks.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<AVCodec, Track> entry = it.next();
+            Track track = entry.getValue();
+            if (track != null && track.mediaType == mediaType) {
+                it.remove();
+            }
+        }
     }
 
     private boolean hasAudioFrameSink() {
@@ -958,6 +969,9 @@ public class LiveSource implements ILiveSource {
             PacketSink videoSink = sink.getVideoSink();
             if (videoSink == null || !sink.isCompleted() || packet.codec != videoSink.getCodec()) {
                 continue;
+            }
+            if (sink.needVideoKeyFrame()) {
+                mVideoKeyFrameDispatched.remove(sink);
             }
             if (!mVideoKeyFrameDispatched.containsKey(sink)) {
                 if (!isKeyFrame) {

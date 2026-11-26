@@ -102,6 +102,10 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
 
     private volatile boolean mCameraStartFailed = false;
 
+    private volatile boolean mPendingSwitchCamera = false;
+
+    private volatile boolean mPendingSwitchSizeChanged = false;
+
     private final Map<Integer, OSD> mStaticOsds = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<Integer, DynamicOSD> mDynamicOsds = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -168,12 +172,14 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
         if (thread != null) {
             thread.interrupt();
             try {
-                thread.join(500);
+                thread.join(2000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
-        releaseVideoComponents();
+        if (thread == null || !thread.isAlive()) {
+            releaseVideoComponents();
+        }
     }
 
     public void wakeup() {
@@ -257,15 +263,10 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
             mConfig.mirrorX = mirrorX;
             mConfig.mirrorY = mirrorY;
 
-            if (sizeChanged) {
-                releaseVideoComponents();
-            } else {
-                releaseVideoSampler();
-                if (mPreprocessSurfaceTexture != null) {
-                    mPreprocessSurfaceTexture.flushReadyQueue();
-                }
-                applyTransformToSurfaceTexture();
-            }
+            // Defer EGL/MediaCodec/Camera teardown to the VideoWorker GL thread to avoid
+            // cross-thread EGL errors and UI thread stalls
+            mPendingSwitchSizeChanged = mPendingSwitchSizeChanged || sizeChanged;
+            mPendingSwitchCamera = true;
             mCameraStartFailed = false;
             mLock.notifyAll();
             if (mThread != null) {
@@ -305,15 +306,37 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
 
     private void workLoop() {
         boolean videoEncoderStartFailed = false;
+        try {
         while (mRunning) {
+            if (mPendingSwitchCamera) {
+                boolean sizeChanged;
+                synchronized (mLock) {
+                    mPendingSwitchCamera = false;
+                    sizeChanged = mPendingSwitchSizeChanged;
+                    mPendingSwitchSizeChanged = false;
+                }
+                if (sizeChanged) {
+                    releaseVideoComponents();
+                } else {
+                    releaseVideoSampler();
+                    if (mPreprocessSurfaceTexture != null) {
+                        mPreprocessSurfaceTexture.flushReadyQueue();
+                    }
+                    applyTransformToSurfaceTexture();
+                }
+                videoEncoderStartFailed = false;
+            }
+
             if (mCameraStartFailed) {
                 releaseVideoComponents();
                 synchronized (mLock) {
-                    try {
-                        mLock.wait();
-                    } catch (InterruptedException e) {
-                        if (!mRunning) {
-                            Thread.currentThread().interrupt();
+                    if (mRunning && mCameraStartFailed) {
+                        try {
+                            mLock.wait();
+                        } catch (InterruptedException e) {
+                            if (!mRunning) {
+                                Thread.currentThread().interrupt();
+                            }
                         }
                     }
                 }
@@ -327,11 +350,13 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
             if (!needVideo) {
                 releaseVideoComponents();
                 synchronized (mLock) {
-                    try {
-                        mLock.wait(300);
-                    } catch (InterruptedException e) {
-                        if (!mRunning) {
-                            Thread.currentThread().interrupt();
+                    if (mRunning) {
+                        try {
+                            mLock.wait(300);
+                        } catch (InterruptedException e) {
+                            if (!mRunning) {
+                                Thread.currentThread().interrupt();
+                            }
                         }
                     }
                 }
@@ -344,21 +369,34 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
             if (!mVideoSamplerStarted) {
                 continue;
             } else if (!needVideoPacket) {
-                //  不需要视频包
+                // 不需要视频包
                 releaseVideoEncoder();
                 videoEncoderStartFailed = false;
                 synchronized (mLock) {
-                    try {
-                        mLock.wait();
-                    } catch (InterruptedException e) {
-                        if (!mRunning) {
-                            Thread.currentThread().interrupt();
+                    if (mRunning && !mPendingSwitchCamera) {
+                        try {
+                            mLock.wait();
+                        } catch (InterruptedException e) {
+                            if (!mRunning) {
+                                Thread.currentThread().interrupt();
+                            }
                         }
                     }
                 }
                 continue;
             } else if (videoEncoderStartFailed) {
-                // 视频编码器启动失败, 不再重试
+                // 视频编码器启动失败: 阻塞等待唤醒，避免 100% CPU 空转死循环
+                synchronized (mLock) {
+                    if (mRunning && !mPendingSwitchCamera) {
+                        try {
+                            mLock.wait(1000);
+                        } catch (InterruptedException e) {
+                            if (!mRunning) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -377,52 +415,55 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
                 continue;
             }
 
-            renderFrameToVideoEncoder(textureFrame);
-            MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
-            for (int i = 0; i < 3; i++) {
-                Packet packet = mSurfaceVideoEncoder != null ? mSurfaceVideoEncoder.drainBuffer(bufferInfo) : null;
-                if (packet == null) {
-                    break;
-                }
-
-                if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                    if (!mVideoTrackReported) {
-                        mOutputCallback.onTrack(mSurfaceVideoEncoder.getTrack());
-                        mVideoTrackReported = true;
+            try {
+                renderFrameToVideoEncoder(textureFrame);
+                MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+                for (int i = 0; i < 3; i++) {
+                    Packet packet = mSurfaceVideoEncoder != null ? mSurfaceVideoEncoder.drainBuffer(bufferInfo) : null;
+                    if (packet == null) {
+                        break;
                     }
-                    continue;
-                }
-                if (bufferInfo.size <= 0) {
-                    continue;
-                }
-                long presentationTimeUs = bufferInfo.presentationTimeUs;
-                long deltaUs = mLastEncodedPresentationTimeUs >= 0
-                        ? presentationTimeUs - mLastEncodedPresentationTimeUs
-                        : -1L;
-//                if (deltaUs >= 0) {
-//                    Log.d("VideoWorker", "packet presentationTimeUs=" + presentationTimeUs
-//                            + ", deltaUs=" + deltaUs
-//                            + ", deltaMs=" + (deltaUs / 1000.0));
-//                } else {
-//                    Log.d("VideoWorker", "packet presentationTimeUs=" + presentationTimeUs
-//                            + ", deltaUs=first-frame");
-//                }
-                mLastEncodedPresentationTimeUs = presentationTimeUs;
 
-                packet.presentationTimeUs = presentationTimeUs;
-                packet.flags = bufferInfo.flags;
-                
-                int defaultDurationMs = mConfig.fps > 0 ? 1000 / mConfig.fps : 33;
-                if (deltaUs < 0) {
-                    packet.duration = 0;
-                } else if (deltaUs > 1000000) { // > 1 second jump
-                    packet.duration = defaultDurationMs;
-                } else {
-                    packet.duration = (int) Math.max(1L, Math.round(deltaUs / 1000.0));
+                    if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        if (!mVideoTrackReported) {
+                            mOutputCallback.onTrack(mSurfaceVideoEncoder.getTrack());
+                            mVideoTrackReported = true;
+                        }
+                        continue;
+                    }
+                    if (bufferInfo.size <= 0) {
+                        continue;
+                    }
+                    long presentationTimeUs = bufferInfo.presentationTimeUs;
+                    long deltaUs = mLastEncodedPresentationTimeUs >= 0
+                            ? presentationTimeUs - mLastEncodedPresentationTimeUs
+                            : -1L;
+                    mLastEncodedPresentationTimeUs = presentationTimeUs;
+
+                    packet.presentationTimeUs = presentationTimeUs;
+                    packet.flags = bufferInfo.flags;
+
+                    int defaultDurationMs = mConfig.fps > 0 ? 1000 / mConfig.fps : 33;
+                    if (deltaUs < 0) {
+                        packet.duration = 0;
+                    } else if (deltaUs > 1000000) { // > 1 second jump
+                        packet.duration = defaultDurationMs;
+                    } else {
+                        packet.duration = (int) Math.max(1L, Math.round(deltaUs / 1000.0));
+                    }
+                    mOutputCallback.onPacket(packet);
                 }
-                mOutputCallback.onPacket(packet);
+            } catch (Exception e) {
+                Log.e("VideoWorker", "Video encode/render error, resetting encoder", e);
+                releaseVideoEncoder();
+            } finally {
+                if (mPreprocessSurfaceTexture != null) {
+                    mPreprocessSurfaceTexture.returnFrame(textureFrame);
+                }
             }
-            mPreprocessSurfaceTexture.returnFrame(textureFrame);
+        }
+        } finally {
+            releaseVideoComponents();
         }
     }
 

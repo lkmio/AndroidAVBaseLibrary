@@ -151,8 +151,10 @@ public class MP4Muxer {
     }
 
     public boolean writeHeader() {
-        startIfReadyLocked(false);
-        return mStarted;
+        synchronized (mLock) {
+            startIfReadyLocked(false);
+            return mStarted;
+        }
     }
 
     private void checkReleased() {

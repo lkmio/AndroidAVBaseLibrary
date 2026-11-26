@@ -62,7 +62,7 @@ public class AudioWorker {
 
     private boolean mAudioStartFailed = false;
 
-    private int mEncoderMark = -1;
+    private Set<AVCodec> mActiveCodecSet = new HashSet<>();
 
     private final ConcurrentHashMap<AVCodec, AudioEncoder> mEncoders = new ConcurrentHashMap<>();
     private final Set<AVCodec> mFailedAudioEncoders = new HashSet<>();
@@ -93,13 +93,16 @@ public class AudioWorker {
         Thread thread = mThread;
         mThread = null;
         if (thread != null) {
+            thread.interrupt();
             try {
-                thread.join(500);
+                thread.join(2000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
-        releaseAudioComponents();
+        if (thread == null || !thread.isAlive()) {
+            releaseAudioComponents();
+        }
     }
 
     public void wakeup() {
@@ -111,20 +114,20 @@ public class AudioWorker {
 
     private void workLoop() {
         byte[] readBuffer = null;
+        try {
         while (mRunning) {
             boolean needAudioFrame = mDemandCallback.needFrame();
             AVCodec[] avCodecs = mDemandCallback.needPacket();
-            int mark = 0;
-            boolean needAudioPacket = false;
+            Set<AVCodec> requiredSet = new HashSet<>();
             if (avCodecs != null) {
                 for (AVCodec codec : avCodecs) {
                     if (codec == null || codec == AVCodec.NONE || mFailedAudioEncoders.contains(codec)) {
                         continue;
                     }
-                    mark += codec.ordinal();
-                    needAudioPacket = true;
+                    requiredSet.add(codec);
                 }
             }
+            boolean needAudioPacket = !requiredSet.isEmpty();
             boolean needAudio = needAudioFrame || needAudioPacket;
 
             // 不需要音频流
@@ -135,7 +138,9 @@ public class AudioWorker {
                         try {
                             mLock.wait(300);
                         } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
+                            if (!mRunning) {
+                                Thread.currentThread().interrupt();
+                            }
                         }
                     }
                 }
@@ -148,7 +153,9 @@ public class AudioWorker {
                         try {
                             mLock.wait();
                         } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
+                            if (!mRunning) {
+                                Thread.currentThread().interrupt();
+                            }
                         }
                     }
                 }
@@ -179,14 +186,12 @@ public class AudioWorker {
 
             // 关闭或开启音频编码器
             if (needAudioPacket) {
-                // 新增或删除的编码器
-                if (mEncoderMark != mark) {
+                if (!mActiveCodecSet.equals(requiredSet)) {
                     reconfigureAudioEncoders(avCodecs);
-                    mEncoderMark = mark;
+                    mActiveCodecSet = new HashSet<>(mEncoders.keySet());
                 }
             } else if (!mEncoders.isEmpty()) {
                 releaseAudioEncoder();
-                mEncoderMark = -1;
             }
 
             // 创建读取PCM的Buffer
@@ -209,21 +214,34 @@ public class AudioWorker {
             if (needAudioFrame) {
                 mReusableFrame.data = readBuffer;
                 mReusableFrame.size = readSize;
-                mOutputCallback.onFrame(mReusableFrame);
+                try {
+                    mOutputCallback.onFrame(mReusableFrame);
+                } catch (Exception e) {
+                    Log.w(TAG, "onFrame callback failed", e);
+                }
             }
 
-            // 编码并且回调音频包
+            // 编码并且回调音频包 (透传每个编码产出包，避免大 PCM 分块时丢失多帧 AAC)
             if (needAudioPacket) {
+                final long framePtsUs = timestampNs / 1000L;
                 for (Map.Entry<AVCodec, AudioEncoder> entry : mEncoders.entrySet()) {
-                    Packet packet = entry.getValue().encode(readBuffer, 0, readSize, timestampNs / 1000L);
-                    if (packet != null) {
-                        if (packet.presentationTimeUs < 0) {
-                            packet.presentationTimeUs = timestampNs / 1000L;
-                        }
-                        mOutputCallback.onPacket(packet);
+                    try {
+                        entry.getValue().encode(readBuffer, 0, readSize, framePtsUs, packet -> {
+                            if (packet != null) {
+                                if (packet.presentationTimeUs < 0) {
+                                    packet.presentationTimeUs = framePtsUs;
+                                }
+                                mOutputCallback.onPacket(packet);
+                            }
+                        });
+                    } catch (Exception e) {
+                        Log.w(TAG, "Audio encode/dispatch failed for codec=" + entry.getKey(), e);
                     }
                 }
             }
+        }
+        } finally {
+            releaseAudioComponents();
         }
     }
 
@@ -272,7 +290,7 @@ public class AudioWorker {
             return new AacEncoder(mConfig.sampleRate, mConfig.channelCount);
         }
         if (codec == AVCodec.G711A || codec == AVCodec.G711U) {
-            return new G711Encoder(codec);
+            return new G711Encoder(codec, mConfig.sampleRate, mConfig.channelCount);
         }
         return null;
     }
@@ -283,7 +301,7 @@ public class AudioWorker {
         }
 
         mEncoders.clear();
-        mEncoderMark = -1;
+        mActiveCodecSet.clear();
     }
 
     private void releaseAudioSampler() {

@@ -110,7 +110,8 @@ public class AacEncoder implements AudioEncoder {
         return AVCodec.AAC;
     }
 
-    public Packet encode(byte[] pcmData, int offset, int size, long ptsUs) {
+    @Override
+    public void encode(byte[] pcmData, int offset, int size, long ptsUs, PacketConsumer consumer) {
         synchronized (mStateLock) {
             if (!mStarted || mCodec == null) {
                 throw new IllegalStateException("encoder is not started");
@@ -122,21 +123,46 @@ public class AacEncoder implements AudioEncoder {
                 throw new IllegalArgumentException("invalid offset/size");
             }
 
-            int inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
-            if (inputIndex >= 0) {
+            int remaining = size;
+            int curOffset = offset;
+            long currentPtsUs = ptsUs;
+            int bytesPerSec = mSampleRate * mChannelCount * 2;
+
+            while (remaining > 0) {
+                int inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
+                if (inputIndex < 0) {
+                    // Drain outputs to free MediaCodec buffers before retrying once
+                    drainAllOutputs(false, consumer);
+                    inputIndex = mCodec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US);
+                    if (inputIndex < 0) {
+                        break;
+                    }
+                }
                 ByteBuffer inputBuffer = mCodec.getInputBuffer(inputIndex);
                 if (inputBuffer == null) {
-                    return null;
+                    mCodec.queueInputBuffer(inputIndex, 0, 0, currentPtsUs, 0);
+                    break;
                 }
                 inputBuffer.clear();
-                inputBuffer.put(pcmData, offset, size);
-                mCodec.queueInputBuffer(inputIndex, 0, size, ptsUs, 0);
-            } else {
-                return null;
+                int chunk = Math.min(remaining, inputBuffer.remaining());
+                inputBuffer.put(pcmData, curOffset, chunk);
+                mCodec.queueInputBuffer(inputIndex, 0, chunk, currentPtsUs, 0);
+                curOffset += chunk;
+                remaining -= chunk;
+                if (bytesPerSec > 0) {
+                    currentPtsUs += (chunk * 1_000_000L) / bytesPerSec;
+                }
+                drainAllOutputs(false, consumer);
             }
 
-            return drainOutput(false);
+            drainAllOutputs(false, consumer);
         }
+    }
+
+    public Packet encode(byte[] pcmData, int offset, int size, long ptsUs) {
+        final Packet[] last = new Packet[1];
+        encode(pcmData, offset, size, ptsUs, packet -> last[0] = packet);
+        return last[0];
     }
 
     public byte[] getAudioSpecificConfig() {
@@ -168,6 +194,61 @@ public class AacEncoder implements AudioEncoder {
                 inputBuffer.clear();
             }
             mCodec.queueInputBuffer(inputIndex, 0, 0, System.nanoTime() / 1000L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+        }
+    }
+
+    private void drainAllOutputs(boolean untilEos, PacketConsumer consumer) {
+        if (mCodec == null) {
+            return;
+        }
+        // Use 0 timeout after first drain so we pull every ready frame without stalling
+        long timeoutUs = untilEos ? DEQUEUE_TIMEOUT_US : 0L;
+        while (true) {
+            int outputIndex = mCodec.dequeueOutputBuffer(mBufferInfo, timeoutUs);
+            if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                return;
+            }
+            if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                MediaFormat outputFormat = mCodec.getOutputFormat();
+                mOutputFormat = outputFormat;
+                ByteBuffer csd0 = outputFormat.getByteBuffer("csd-0");
+                if (csd0 != null) {
+                    ByteBuffer duplicate = csd0.duplicate();
+                    byte[] config = new byte[duplicate.remaining()];
+                    duplicate.get(config);
+                    mAudioSpecificConfig = config;
+                }
+                continue;
+            }
+            if (outputIndex < 0) {
+                continue;
+            }
+
+            ByteBuffer outputBuffer = mCodec.getOutputBuffer(outputIndex);
+            boolean eos = (mBufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+            if (outputBuffer != null && mBufferInfo.size > 0) {
+                ByteBuffer dataBuffer = outputBuffer.duplicate();
+                dataBuffer.position(mBufferInfo.offset);
+                dataBuffer.limit(mBufferInfo.offset + mBufferInfo.size);
+                ensureOutputBufferCapacity(mBufferInfo.size);
+                mOutputDataBuffer.clear();
+                mOutputDataBuffer.put(dataBuffer);
+                mOutputDataBuffer.flip();
+
+                boolean isConfig = (mBufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                if (!isConfig && consumer != null) {
+                    mReusablePacket.codec = AVCodec.AAC;
+                    mReusablePacket.data = mOutputDataBuffer;
+                    mReusablePacket.presentationTimeUs = mBufferInfo.presentationTimeUs;
+                    mReusablePacket.duration = (int) Math.max(1L, Math.round(1024_000.0 / mSampleRate));
+                    mReusablePacket.flags = mBufferInfo.flags;
+                    consumer.onPacket(mReusablePacket);
+                }
+            }
+            mCodec.releaseOutputBuffer(outputIndex, false);
+            if (eos) {
+                return;
+            }
         }
     }
 

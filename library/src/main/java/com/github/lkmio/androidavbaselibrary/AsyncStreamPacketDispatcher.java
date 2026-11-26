@@ -9,24 +9,30 @@ import java.util.concurrent.TimeUnit;
 public final class AsyncStreamPacketDispatcher {
     private static final String TAG = "AsyncStreamPacket";
     private static final long SLOW_CALLBACK_THRESHOLD_NS = 5_000_000L;
+    private static final int DEFAULT_MAX_QUEUE_SIZE = 120;
 
     public interface Callback {
         void onPacket(Packet packet);
     }
 
     private final Callback mCallback;
-    
-    private final LinkedBlockingQueue<Packet> mQueue = new LinkedBlockingQueue<>();
+
+    private final LinkedBlockingQueue<Packet> mQueue;
 
     private volatile boolean mRunning = true;
 
     private final Thread mThread;
 
     public AsyncStreamPacketDispatcher(String threadName, Callback callback) {
+        this(threadName, DEFAULT_MAX_QUEUE_SIZE, callback);
+    }
+
+    public AsyncStreamPacketDispatcher(String threadName, int maxQueueSize, Callback callback) {
         if (callback == null) {
             throw new IllegalArgumentException("callback == null");
         }
         mCallback = callback;
+        mQueue = new LinkedBlockingQueue<>(Math.max(16, maxQueueSize));
         mThread = new Thread(this::loop, threadName);
         mThread.start();
     }
@@ -62,10 +68,12 @@ public final class AsyncStreamPacketDispatcher {
     public void close() {
         mRunning = false;
         mThread.interrupt();
-        try {
-            mThread.join(500);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (Thread.currentThread() != mThread) {
+            try {
+                mThread.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
         drainQueue();
     }

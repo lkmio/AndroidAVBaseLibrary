@@ -50,6 +50,14 @@ public class RecordMP4Sink extends StreamSinkImpl {
 
         mHandler = handler;
         mSegmentDurationSeconds = Math.max(60, segmentDurationSeconds);
+        // Offload MP4 disk writes to a bounded async worker so slow storage never blocks AV capture threads
+        setPacketDispatcher(new AsyncStreamPacketDispatcher("RecordMP4Sink-Writer", 120, this::onPacket));
+    }
+
+    public String getCurrentSegmentPath() {
+        synchronized (mLock) {
+            return mCurrentSegmentPath;
+        }
     }
 
     public void setSegmentDurationSeconds(int seconds) {
@@ -64,18 +72,34 @@ public class RecordMP4Sink extends StreamSinkImpl {
     @Override
     public void onPacket(Packet packet) {
         assert packet.codec == mSpecifyVideoCodec || packet.codec == AVCodec.AAC;
-        if (mMuxer == null || !mMuxer.isStarted()) {
-            return;
-        }
-
+        Exception writeError = null;
         synchronized (mLock) {
+            if (mMuxer == null || !mMuxer.isStarted()) {
+                return;
+            }
+
+            boolean isVideo = (packet.codec == mSpecifyVideoCodec);
+            boolean isVideoKeyFrame = isVideo && packet.isVideoKeyFrame();
+
+            // Roll segment strictly at a video keyframe boundary BEFORE writing the keyframe
+            // so the new MP4 segment always starts with an IDR frame.
+            if (mMuxer.getDurationSeconds() >= mSegmentDurationSeconds) {
+                mWaitingNextVideoBoundary = true;
+            }
+            if (mWaitingNextVideoBoundary && isVideoKeyFrame) {
+                rollSegmentLocked();
+                if (mMuxer == null || !mMuxer.isStarted()) {
+                    return;
+                }
+            }
+
             MediaCodec.BufferInfo bufferInfo = buildBufferInfo(packet);
             ByteBuffer data = packet.data.duplicate();
             data.position(0);
             data.limit(packet.data.limit());
 
             try {
-                if (packet.codec == mSpecifyVideoCodec) {
+                if (isVideo) {
                     mMuxer.writeVideoSampleData(data, bufferInfo);
                 } else if (packet.codec == AVCodec.AAC) {
                     mMuxer.writeAudioSampleData(data, bufferInfo);
@@ -84,21 +108,13 @@ public class RecordMP4Sink extends StreamSinkImpl {
                 }
             } catch (Exception e) {
                 Log.e(TAG, "write sample data failed", e);
-                mHandler.onError(e);
                 closeCurrentSegmentLocked();
                 mWaitingNextVideoBoundary = true;
-                return;
+                writeError = e;
             }
-
-            if (mMuxer.getDurationSeconds() >= mSegmentDurationSeconds) {
-                if (packet.codec == mSpecifyVideoCodec) {
-                    rollSegmentLocked();
-                } else {
-                    mWaitingNextVideoBoundary = true;
-                }
-            } else if (mWaitingNextVideoBoundary && packet.codec == mSpecifyVideoCodec) {
-                rollSegmentLocked();
-            }
+        }
+        if (writeError != null) {
+            mHandler.onError(writeError);
         }
     }
 
@@ -114,9 +130,10 @@ public class RecordMP4Sink extends StreamSinkImpl {
                 if (track.width != cachedTrack.width || track.height != cachedTrack.height) {
                     synchronized (mLock) {
                         closeCurrentSegmentLocked();
+                        removeTrack(cachedTrack);
+                        addTrack(track);
+                        createSegmentLocked();
                     }
-                    removeTrack(cachedTrack);
-                    addTrack(track);
                 }
             }
             return;
@@ -134,7 +151,9 @@ public class RecordMP4Sink extends StreamSinkImpl {
             expectTrackCount++;
         }
         if (expectTrackCount == trackSize()) {
-            createSegment();
+            synchronized (mLock) {
+                createSegmentLocked();
+            }
         }
     }
 
@@ -149,13 +168,14 @@ public class RecordMP4Sink extends StreamSinkImpl {
 
     @Override
     public void close() {
+        // Stop async writer thread first so no packet writes race with muxer teardown
+        releasePacketDispatcher();
         synchronized (mLock) {
             closeCurrentSegmentLocked();
         }
-        releasePacketDispatcher();
     }
 
-    private void createSegment() {
+    private void createSegmentLocked() {
         if (mMuxer != null) {
             return;
         }
@@ -255,7 +275,7 @@ public class RecordMP4Sink extends StreamSinkImpl {
 
     private void rollSegmentLocked() {
         closeCurrentSegmentLocked();
-        createSegment();
+        createSegmentLocked();
     }
 
     private void closeCurrentSegmentLocked() {
@@ -293,6 +313,8 @@ public class RecordMP4Sink extends StreamSinkImpl {
 
     @Override
     public void writeHeader() {
-        createSegment();
+        synchronized (mLock) {
+            createSegmentLocked();
+        }
     }
 }
