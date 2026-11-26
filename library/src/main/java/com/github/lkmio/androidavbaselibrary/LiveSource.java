@@ -55,7 +55,7 @@ public class LiveSource implements ILiveSource {
 
     private AudioWorker mAudioWorker;
 
-    private VideoWorker mVideoWorker;
+    private volatile VideoWorker mVideoWorker;
 
     private Camera2Session.OnCameraOpenListener mPendingCameraOpenListener;
 
@@ -476,8 +476,8 @@ public class LiveSource implements ILiveSource {
                 }
             }
             updateSinkStatus();
-            if (mVideoWorker != null && hasVideoPacketSinkDemand()) {
-                mVideoWorker.requestKeyFrame();
+            if (hasVideoPacketSinkDemand()) {
+                requestKeyFrame();
             }
         }
         return added;
@@ -492,6 +492,14 @@ public class LiveSource implements ILiveSource {
         if (removed) {
             mVideoKeyFrameDispatched.remove(sink);
             updateSinkStatus();
+        }
+    }
+
+    /** Request a sync frame from the current video encoder. */
+    public void requestKeyFrame() {
+        VideoWorker worker = mVideoWorker;
+        if (worker != null) {
+            worker.requestKeyFrame();
         }
     }
 

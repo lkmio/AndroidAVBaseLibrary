@@ -47,7 +47,7 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.github.lkmio'
                 artifactId = 'AndroidAVBaseLibrary'
-                version = 'v1.1.5'
+                version = 'v1.1.6'
             }
         }
     }

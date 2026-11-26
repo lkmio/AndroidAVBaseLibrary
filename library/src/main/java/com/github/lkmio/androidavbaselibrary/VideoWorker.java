@@ -13,6 +13,7 @@ import com.github.lkmio.androidavbaselibrary.filter.Texture2DDrawer;
 
 import java.nio.ByteBuffer;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableListener {
 
@@ -75,6 +76,8 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
     private final OutputCallback mOutputCallback;
 
     private volatile boolean mRunning = false;
+
+    private final AtomicBoolean mKeyFrameRequested = new AtomicBoolean();
 
     private Thread mThread;
 
@@ -156,6 +159,7 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
             if (mRunning) {
                 return;
             }
+            mKeyFrameRequested.set(false);
             mRunning = true;
             mThread = new Thread(this::workLoop, "LiveSource-VideoWorker");
             mThread.start();
@@ -190,8 +194,18 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
     }
 
     public void requestKeyFrame() {
-        if (mSurfaceVideoEncoder != null) {
-            mSurfaceVideoEncoder.requestSyncFrame();
+        if (mRunning) {
+            mKeyFrameRequested.set(true);
+        }
+    }
+
+    private void applyKeyFrameRequest() {
+        if (mVideoEncoderStarted && mKeyFrameRequested.getAndSet(false)) {
+            try {
+                mSurfaceVideoEncoder.requestSyncFrame();
+            } catch (RuntimeException e) {
+                Log.w("VideoWorker", "Requesting a sync frame failed", e);
+            }
         }
     }
 
@@ -416,6 +430,7 @@ public class VideoWorker implements PreprocessSurfaceTexture.OnFrameAvailableLis
             }
 
             try {
+                applyKeyFrameRequest();
                 renderFrameToVideoEncoder(textureFrame);
                 MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
                 for (int i = 0; i < 3; i++) {
