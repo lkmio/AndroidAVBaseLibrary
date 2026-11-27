@@ -20,6 +20,7 @@ import java.util.Objects;
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import com.github.lkmio.androidavbaselibrary.watermark.WatermarkManager;
 
 public class LiveSource implements ILiveSource {
@@ -64,7 +65,7 @@ public class LiveSource implements ILiveSource {
 
     private final List<CameraUtils.CameraInfo> mBuilderCameraInfos;
 
-    private ILiveSource.SnapshotCallback mSnapshotCallback;
+    private final AtomicReference<SnapshotCallback> mSnapshotCallback = new AtomicReference<>();
     private ByteBuffer mSnapshotBuffer;
     private Bitmap mSnapshotBitmap;
 
@@ -372,6 +373,7 @@ public class LiveSource implements ILiveSource {
                 return;
             }
             mStarted = false;
+            mSnapshotCallback.set(null);
         }
         stopAudioWorkThread();
         stopVideoWorkThread();
@@ -745,7 +747,7 @@ public class LiveSource implements ILiveSource {
     }
 
     private boolean hasVideoFrameSink() {
-        return !mVideoFrameSinks.isEmpty();
+        return !mVideoFrameSinks.isEmpty() || mSnapshotCallback.get() != null;
     }
 
     private boolean hasVideoPacketSinkDemand() {
@@ -768,8 +770,9 @@ public class LiveSource implements ILiveSource {
     }
 
     private void wakeupVideoWorkThread() {
-        if (mVideoWorker != null) {
-            mVideoWorker.wakeup();
+        VideoWorker worker = mVideoWorker;
+        if (worker != null) {
+            worker.wakeup();
         }
     }
 
@@ -923,7 +926,23 @@ public class LiveSource implements ILiveSource {
 
     @Override
     public void takePhoto(SnapshotCallback callback) {
-        mSnapshotCallback = callback;
+        mSnapshotCallback.set(callback);
+        if (callback != null && mVideoConfig != null) start();
+        wakeupVideoWorkThread();
+    }
+
+    /** Request one frame without replacing an already pending snapshot. */
+    public boolean requestPhoto(SnapshotCallback callback) {
+        if (callback == null || mVideoConfig == null || !mSnapshotCallback.compareAndSet(null, callback)) {
+            return false;
+        }
+        start();
+        wakeupVideoWorkThread();
+        return true;
+    }
+
+    public void cancelPhoto(SnapshotCallback callback) {
+        if (mSnapshotCallback.compareAndSet(callback, null)) wakeupVideoWorkThread();
     }
 
     private Bitmap extractBitmap(Frame frame) {
@@ -974,15 +993,15 @@ public class LiveSource implements ILiveSource {
     }
 
     private void dispatchVideoFrame(Frame frame) {
-        ILiveSource.SnapshotCallback callback = mSnapshotCallback;
+        SnapshotCallback callback = mSnapshotCallback.getAndSet(null);
         if (callback != null) {
-            mSnapshotCallback = null;
             try {
                 Bitmap bitmap = extractBitmap(frame);
                 callback.onSnapshot(bitmap);
             } catch (Exception e) {
                 Log.w(TAG, "extractBitmap failed", e);
             }
+            wakeupVideoWorkThread();
         }
 
         for (FrameSink sink : mVideoFrameSinks) {
